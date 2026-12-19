@@ -6,10 +6,11 @@ import net.minecraft.client.gui.screen.ingame.MerchantScreen;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.world.ClientWorld;
 import net.minecraft.entity.passive.VillagerEntity;
+import net.minecraft.entity.player.PlayerInventory;
+import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.network.packet.c2s.play.SelectMerchantTradeC2SPacket;
-import net.minecraft.entity.player.PlayerInventory;
 import net.minecraft.screen.MerchantScreenHandler;
 import net.minecraft.screen.PlayerScreenHandler;
 import net.minecraft.screen.ScreenHandler;
@@ -20,19 +21,18 @@ import net.minecraft.util.ActionResult;
 import net.minecraft.util.Hand;
 import net.minecraft.util.hit.EntityHitResult;
 import net.minecraft.util.hit.HitResult;
-import net.minecraft.util.math.Box;
-import net.minecraft.world.RaycastContext;
-import net.minecraft.world.World;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.village.TradeOffer;
 import net.minecraft.village.TradeOfferList;
-import net.minecraft.village.VillagerProfession;
+import net.minecraft.world.RaycastContext;
+import net.minecraft.world.World;
 
 import java.util.*;
 
-/** Fully automatic loop: find farmer -> path to it (crawl tunnels included) -> trade -> next farmer. */
+/** Automatic loop: find villager -> path to it (crawl tunnels included) -> trade -> next villager. */
 public final class TradeBot {
     private enum State { SEARCH, WALK, INTERACT, TRADING, SELL_WAIT, SELL }
 
@@ -47,19 +47,19 @@ public final class TradeBot {
     private long tick;
 
     private VillagerEntity target;
+    private String tradeProfession;
     private List<BlockPos> path = List.of();
-    private int pathIndex, pathAge, stuckTicks, repaths, interactTicks, idleTicks;
+    private int pathIndex, pathAge, stuckTicks, repaths, interactTicks, idleTicks, emptyPathTicks;
     private Vec3d lastPos = Vec3d.ZERO;
     private final Map<UUID, Long> cooldown = new HashMap<>();
 
     private int tradeTicks, waitTicks, settle, selectedOffer = -1, tradesDone;
-
-    // ------------------------------------------------------------------ control
-
     private int totalTrades;
     private int sellTicks, sellNoProgress, sellEndWait, lastRemaining = -1, sellCooldown;
     private boolean justSold, abortFull, skippedPrice;
     private long lastDiag = -1000;
+
+    // ------------------------------------------------------------------ control
 
     public boolean isEnabled() { return enabled; }
 
@@ -78,10 +78,11 @@ public final class TradeBot {
 
     public void start(MinecraftClient mc) {
         if (enabled) return;
-        if (Config.selectedCount() == 0) { msg(mc, "Auto Trader: pick at least one item first (K)"); return; }
+        if (Config.enabledCount() == 0) { msg(mc, "Auto Trader: pick at least one item first (K)"); return; }
         enabled = true;
         resetTarget();
         cooldown.clear();
+        justSold = false;
         msg(mc, "Auto Trader: ON");
     }
 
@@ -95,16 +96,30 @@ public final class TradeBot {
 
     private void resetTarget() {
         target = null; path = List.of(); pathIndex = 0; pathAge = 0; stuckTicks = 0;
-        repaths = 0; interactTicks = 0; state = State.SEARCH;
+        repaths = 0; interactTicks = 0; emptyPathTicks = 0; state = State.SEARCH;
     }
 
     // --------------------------------------------------------------------- tick
 
+    /** Never lets an exception escape: a bug stops the bot instead of crashing the game. */
     public void onTick(MinecraftClient mc) {
         if (!enabled) return;
+        try {
+            tickInner(mc);
+        } catch (Throwable t) {
+            t.printStackTrace();
+            String why = t.getClass().getSimpleName() + (t.getMessage() == null ? "" : ": " + t.getMessage());
+            try { stop(mc, "Auto Trader stopped after an error (" + why + ")"); } catch (Throwable ignored) { enabled = false; }
+        }
+    }
+
+    private void tickInner(MinecraftClient mc) {
         ClientPlayerEntity p = mc.player;
         ClientWorld w = mc.world;
-        if (p == null || w == null || !p.isAlive()) { stop(mc, null); return; }
+        if (p == null || w == null || mc.getNetworkHandler() == null || mc.interactionManager == null || !p.isAlive()) {
+            stop(mc, null);
+            return;
+        }
         tick++;
 
         if (mc.currentScreen instanceof MerchantScreen ms) {
@@ -112,12 +127,13 @@ public final class TradeBot {
             if (state != State.TRADING) {
                 state = State.TRADING;
                 tradeTicks = 0; waitTicks = 0; settle = 0; selectedOffer = -1; tradesDone = 0;
+                tradeProfession = target != null ? professionOf(target) : null;
             }
             tickTrade(mc, ms);
             return;
         }
         if (state == State.SELL_WAIT || state == State.SELL) { releaseKeys(mc); tickSell(mc, p); return; }
-        if (mc.currentScreen != null) { releaseKeys(mc); return; }   // chat, pause menu, etc.
+        if (mc.currentScreen != null) { releaseKeys(mc); return; }   // chat, menus, etc.
         if (state == State.TRADING) { state = State.SEARCH; target = null; }
 
         switch (state) {
@@ -142,15 +158,15 @@ public final class TradeBot {
         }
         justSold = false;
         if (countItem(p, Items.EMERALD) == 0) { stop(mc, "Auto Trader: out of emeralds"); return; }
-        if (Config.selectedCount() == 0) { stop(mc, "Auto Trader: no items selected"); return; }
+        if (Config.enabledCount() == 0) { stop(mc, "Auto Trader: no items selected"); return; }
         if (allAtLimit(p)) { stop(mc, "Auto Trader: item limit reached"); return; }
 
-        List<VillagerEntity> farmers = w.getEntitiesByClass(VillagerEntity.class,
-                p.getBoundingBox().expand(SEARCH_RADIUS), v -> isCandidate(v));
-        farmers.sort(Comparator.comparingDouble(v -> v.squaredDistanceTo(p)));
+        List<VillagerEntity> candidates = w.getEntitiesByClass(VillagerEntity.class,
+                p.getBoundingBox().expand(SEARCH_RADIUS), this::isCandidate);
+        candidates.sort(Comparator.comparingDouble(v -> v.squaredDistanceTo(p)));
 
         int tried = 0;
-        for (VillagerEntity v : farmers) {
+        for (VillagerEntity v : candidates) {
             if (tried++ >= 5) break;
             Vec3d goal = goalPoint(v);
             List<BlockPos> found = PathFinder.find(w, p.getBlockPos(), goal, REACH, pos -> hasLos(w, pos, v));
@@ -158,24 +174,30 @@ public final class TradeBot {
                 cooldown.put(v.getUuid(), tick + FAIL_COOLDOWN);
                 if (tick - lastDiag > 200) {
                     lastDiag = tick;
-                    chat(mc, "Auto Trader: no farmer reachable with a clear view (walls/other villagers in the way). " + PathFinder.describe(w, p.getBlockPos()));
+                    chat(mc, "Auto Trader: no villager reachable with a clear view (walls/other villagers in the way). "
+                            + PathFinder.describe(w, p.getBlockPos()));
                 }
                 continue;
             }
-            target = v; path = found; pathIndex = 0; pathAge = 0; stuckTicks = 0; repaths = 0;
+            target = v; path = found; pathIndex = 0; pathAge = 0; stuckTicks = 0; repaths = 0; emptyPathTicks = 0;
             lastPos = new Vec3d(p.getX(), p.getY(), p.getZ());
             state = State.WALK;
-            msg(mc, "Auto Trader: heading to farmer");
+            msg(mc, "Auto Trader: heading to a " + professionOf(v));
             return;
         }
-        if (idleTicks++ % 10 == 0) msg(mc, "Auto Trader: no reachable farmer, waiting...");
+        if (idleTicks++ % 10 == 0) msg(mc, "Auto Trader: no reachable villager, waiting...");
     }
 
     private boolean isCandidate(VillagerEntity v) {
         if (!v.isAlive() || v.isBaby()) return false;
-        if (!v.getVillagerData().profession().matchesKey(VillagerProfession.FARMER)) return false;
+        String prof = professionOf(v);
+        if (!Catalog.PROFESSIONS.contains(prof) || !Config.anyEnabled(prof)) return false;
         Long until = cooldown.get(v.getUuid());
         return until == null || tick >= until;
+    }
+
+    private static String professionOf(VillagerEntity v) {
+        return v.getVillagerData().profession().getKey().map(k -> k.getValue().getPath()).orElse("");
     }
 
     private static Vec3d goalPoint(VillagerEntity v) {
@@ -198,12 +220,18 @@ public final class TradeBot {
         stuckTicks = pos.squaredDistanceTo(lastPos) < 0.0004 ? stuckTicks + 1 : 0;
         lastPos = pos;
 
-        // Re-scan: path blocked/changed, we got stuck, ran out of path, or the villager wandered off.
         boolean villagerMoved = !path.isEmpty() && pathAge % 40 == 0
                 && path.get(path.size() - 1).toCenterPos().distanceTo(goalPoint(target)) > 4;
         if (stuckTicks > 30 || pathAge > 1200 || pathIndex >= path.size() || !aheadValid(w) || villagerMoved) {
             if (!repath(mc, p, w)) return;
         }
+
+        if (path.isEmpty() || pathIndex >= path.size()) {   // nothing left to walk but no clear view yet
+            releaseKeys(mc);
+            if (++emptyPathTicks > 40) giveUp(mc, FAIL_COOLDOWN);
+            return;
+        }
+        emptyPathTicks = 0;
 
         BlockPos next = path.get(pathIndex);
         double cx = next.getX() + 0.5, cz = next.getZ() + 0.5;
@@ -225,6 +253,7 @@ public final class TradeBot {
     }
 
     private boolean aheadValid(ClientWorld w) {
+        if (path.isEmpty()) return true;
         int end = Math.min(pathIndex + 3, path.size() - 1);
         for (int i = pathIndex; i <= end; i++) {
             if (!PathFinder.standable(w, path.get(i))) return false;
@@ -238,7 +267,7 @@ public final class TradeBot {
                 pos -> hasLos(w, pos, target));
         if (found == null) { giveUp(mc, FAIL_COOLDOWN); return false; }
         path = found; pathIndex = 0; pathAge = 0; stuckTicks = 0;
-        return !found.isEmpty() || inReach(p, target);
+        return true;
     }
 
     private void giveUp(MinecraftClient mc, long cd) {
@@ -256,13 +285,13 @@ public final class TradeBot {
     private void tickInteract(MinecraftClient mc, ClientPlayerEntity p) {
         releaseKeys(mc);
         if (target == null || !target.isAlive()) { resetTarget(); return; }
+
         Vec3d eye = p.getEyePos();
         Vec3d t = inReach(p, target) ? aimPoint(mc.world, eye, target) : null;
         if (t == null) {   // too far or something is in the way: keep walking to a spot with a clear view
             state = State.WALK; pathAge = 0; path = List.of(); pathIndex = 0;
             return;
         }
-
         double dx = t.x - eye.x, dy = t.y - eye.y, dz = t.z - eye.z;
         p.setYaw((float) (MathHelper.atan2(dz, dx) * 57.29577951308232) - 90f);
         p.setPitch((float) -(MathHelper.atan2(dy, Math.sqrt(dx * dx + dz * dz)) * 57.29577951308232));
@@ -276,7 +305,7 @@ public final class TradeBot {
         }
     }
 
-    // ---- line of sight (a villager behind a wall can't be clicked, like in the real game) ----
+    // ---- line of sight (a villager behind a wall or another villager can't be clicked) ----
 
     private static Vec3d aimPoint(World w, Vec3d eye, VillagerEntity v) {
         Box b = v.getBoundingBox();
@@ -310,6 +339,7 @@ public final class TradeBot {
 
     /** Same packet sequence as a real right-click on an entity you are looking at. */
     private void rightClick(MinecraftClient mc, ClientPlayerEntity p) {
+        if (mc.interactionManager == null || target == null) return;
         Vec3d eye = p.getEyePos();
         Vec3d end = eye.add(p.getRotationVec(1.0f).multiply(6.0));
         Vec3d hit = target.getBoundingBox().raycast(eye, end).orElse(target.getBoundingBox().getCenter());
@@ -350,40 +380,30 @@ public final class TradeBot {
         if (++waitTicks > 12) finishTrade(mc);   // trade sold out / no output
     }
 
+    /** Index of the first offer that is wanted, affordable and within the price limit; -1 if none. */
     private int pickOffer(ClientPlayerEntity p, TradeOfferList offers) {
         for (int i = 0; i < offers.size(); i++) {
             TradeOffer o = offers.get(i);
-            ItemStack sell = o.getSellItem();
-            if (!Config.wants(sell.getItem())) continue;
+            Catalog.Entry e = Catalog.find(tradeProfession, o.getSellItem());
+            if (e == null || !Config.isEnabled(e)) continue;
             int lim = Config.limit();
-            if (lim > 0 && countItem(p, sell.getItem()) >= lim) continue;
+            if (lim > 0 && countMatching(p, e) >= lim) continue;
             if (o.isDisabled()) continue;
+
             ItemStack a = o.getDisplayedFirstBuyItem(), b = o.getDisplayedSecondBuyItem();
-            if (!a.isOf(Items.EMERALD) || !(b.isEmpty() || b.isOf(Items.EMERALD))) continue;   // emerald-only trades
-            if (!priceOk(sell, a, b)) { skippedPrice = true; continue; }                       // too expensive
-            if (countItem(p, a.getItem()) < a.getCount()) continue;
+            if (!a.isOf(Items.EMERALD)) continue;                                        // we only pay in emeralds...
+            if (!b.isEmpty() && !(e.extra != null && b.isOf(e.extra))) continue;         // ...plus the one extra item some trades need
+            if (a.getCount() > Config.maxPrice(e)) { skippedPrice = true; continue; }    // too expensive
+            if (countItem(p, Items.EMERALD) < a.getCount()) continue;
             if (!b.isEmpty() && countItem(p, b.getItem()) < b.getCount()) continue;
             return i;
         }
         return -1;
     }
 
-    /**
-     * Price limits (never pay more than this, cheaper is fine):
-     *   apples          - 1 emerald for 4 apples
-     *   golden carrots  - 3 emeralds for 3 golden carrots
-     * The offer shown here already includes demand / reputation changes.
-     */
-    private static boolean priceOk(ItemStack sell, ItemStack a, ItemStack b) {
-        int cost = a.getCount() + (b.isEmpty() ? 0 : b.getCount());
-        if (sell.isOf(Items.APPLE)) return sell.getCount() >= 4 && cost <= 1;
-        if (sell.isOf(Items.GOLDEN_CARROT)) return sell.getCount() >= 3 && cost <= 3;
-        return true;
-    }
-
     private void finishTrade(MinecraftClient mc) {
         if (skippedPrice) {
-            chat(mc, "Auto Trader: price too high on this villager (limit: apples 1 emerald for 4, golden carrots 3 emeralds for 3)");
+            chat(mc, "Auto Trader: skipped trades above your price limit on this villager");
             skippedPrice = false;
         }
         if (target != null) {
@@ -393,7 +413,7 @@ public final class TradeBot {
         abortFull = false;
         totalTrades += tradesDone;
         if (tradesDone > 0) msg(mc, "Auto Trader: " + tradesDone + " trades done");
-        mc.player.closeHandledScreen();
+        if (mc.player != null) mc.player.closeHandledScreen();
         target = null; path = List.of(); state = State.SEARCH;
     }
 
@@ -454,7 +474,7 @@ public final class TradeBot {
 
     /** Close the menu (same as pressing ESC / E) and go back to trading. */
     private void endSell(MinecraftClient mc) {
-        if (sellMenuOpen(mc)) mc.player.closeHandledScreen();
+        if (sellMenuOpen(mc) && mc.player != null) mc.player.closeHandledScreen();
         justSold = true;
         sellCooldown = 20;
         state = State.SEARCH;
@@ -465,13 +485,22 @@ public final class TradeBot {
     private boolean allAtLimit(ClientPlayerEntity p) {
         int lim = Config.limit();
         if (lim <= 0) return false;
-        for (net.minecraft.item.Item i : Config.OPTIONS) {
-            if (Config.wants(i) && countItem(p, i) < lim) return false;
+        for (Catalog.Entry e : Catalog.ALL) {
+            if (Config.isEnabled(e) && countMatching(p, e) < lim) return false;
         }
         return true;
     }
 
-    private static int countItem(ClientPlayerEntity p, net.minecraft.item.Item item) {
+    private static int countMatching(ClientPlayerEntity p, Catalog.Entry e) {
+        int n = 0;
+        for (int i = 0; i < p.getInventory().size(); i++) {
+            ItemStack s = p.getInventory().getStack(i);
+            if (!s.isEmpty() && e.matches(s)) n += s.getCount();
+        }
+        return n;
+    }
+
+    private static int countItem(ClientPlayerEntity p, Item item) {
         int n = 0;
         for (int i = 0; i < p.getInventory().size(); i++) {
             ItemStack s = p.getInventory().getStack(i);

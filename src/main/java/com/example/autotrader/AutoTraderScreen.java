@@ -3,12 +3,12 @@ package com.example.autotrader;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.Screen;
-import net.minecraft.client.gui.widget.ButtonWidget;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.text.Text;
 import net.minecraft.util.Formatting;
+import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -16,165 +16,162 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /**
- * Click-GUI style menu: floating violet panels, glowing active rows, a tab pill at the bottom,
- * animated gradient title, drifting sparkles. Everything is painted by hand in render();
- * invisible (not drawn) buttons only provide the click areas.
+ * Click-GUI: floating violet panels you can drag by the header, collapse (click the header or
+ * right-click it), and scroll. Mouse input is read by polling GLFW, so there are no widgets.
  */
 public class AutoTraderScreen extends Screen {
-    private enum Kind { TOGGLE, INFO, BUTTON }
 
-    private static final class Row {
-        final Kind kind;
+    // ---------------------------------------------------------------- model
+
+    private static final class R {
+        final Catalog.Entry entry;           // non-null: item row with toggle + price stepper
         final Supplier<String> label;
         final Item icon;
         final BooleanSupplier on;
         final Supplier<String> value;
         final Runnable click;
         final int h;
-        float hover, onAnim;
+        final boolean big;
+        float onAnim, hover;
         int x, y, w;
 
-        Row(Kind kind, Supplier<String> label, Item icon, BooleanSupplier on, Supplier<String> value, Runnable click, int h) {
-            this.kind = kind; this.label = label; this.icon = icon; this.on = on;
-            this.value = value; this.click = click; this.h = h;
+        R(Catalog.Entry entry, Supplier<String> label, Item icon, BooleanSupplier on,
+          Supplier<String> value, Runnable click, int h, boolean big) {
+            this.entry = entry; this.label = label; this.icon = icon; this.on = on;
+            this.value = value; this.click = click; this.h = h; this.big = big;
+        }
+
+        static R entry(Catalog.Entry e) { return new R(e, () -> e.name, e.icon, null, null, null, ROW_H, false); }
+        static R action(String l, Item icon, BooleanSupplier on, Supplier<String> v, Runnable c) {
+            return new R(null, () -> l, icon, on, v, c, ROW_H, false);
+        }
+        static R info(String l, Supplier<String> v) { return new R(null, () -> l, null, null, v, null, ROW_H, false); }
+        static R big(Supplier<String> l, BooleanSupplier on, Runnable c) {
+            return new R(null, l, null, on, null, c, 24, true);
         }
     }
 
-    private static final class Panel {
-        final String title;
+    private static final class P {
+        final String id, title;
         final Item icon;
         final int w;
-        int x, y, h;
-        final List<Row> rows = new ArrayList<>();
+        final List<R> rows = new ArrayList<>();
+        float x, y, scroll, open = 1f;
+        boolean collapsed;
 
-        Panel(String title, Item icon, int w) { this.title = title; this.icon = icon; this.w = w; }
+        P(String id, String title, Item icon, int w) { this.id = id; this.title = title; this.icon = icon; this.w = w; }
     }
 
-    private static final int HEADER = 24, ROW_H = 18, BTN_H = 24, ROW_GAP = 2, PANEL_GAP = 16;
-    private static final int TOP_MARGIN = 30, BOTTOM_MARGIN = 40;
+    private static final int HEADER = 22, ROW_H = 18, ROW_GAP = 2, PAD = 5, COLLAPSED_W = 118;
     private static final int TAB_W = 72, TAB_H = 22;
 
     private static final int VIOLET = 0xFF8B5CF6, VIOLET_LIGHT = 0xFFA78BFA, CYAN = 0xFF22D3EE;
     private static final int TEXT = 0xFFEDE9FE, MUTED = 0xFF9F8FD0;
-    private static final String[] TABS = {"Trade", "Settings", "Stats"};
+    private static final String[] TABS = {"Panels", "Stats", "Config"};
 
     private final Screen parent;
-    private final List<Panel> panels = new ArrayList<>();
+    private final List<P> panels = new ArrayList<>();
     private int tab = 0, pendingTab = -1;
     private float tabAnimX;
+    private String hint = "";
+    private boolean errored;
+
+    // mouse state (polled)
+    private boolean prevL, prevR;
+    private P dragP, scrollP;
+    private float dragDX, dragDY;
+    private int pressX, pressY;
+    private boolean dragMoved;
 
     public AutoTraderScreen(Screen parent) {
         super(Text.literal("Auto Trader"));
         this.parent = parent;
     }
 
-    // ------------------------------------------------------------- content
-
-    private Row toggle(String label, Item icon, BooleanSupplier on, Supplier<String> value, Runnable click) {
-        return new Row(Kind.TOGGLE, () -> label, icon, on, value, click, ROW_H);
-    }
-
-    private Row info(String label, Supplier<String> value) {
-        return new Row(Kind.INFO, () -> label, null, null, value, null, ROW_H);
-    }
+    // -------------------------------------------------------------- content
 
     private void build() {
         panels.clear();
         TradeBot bot = AutoTraderMod.BOT;
 
         if (tab == 0) {
-            Panel items = new Panel("Farmer Items", Items.WHEAT, 150);
-            for (Item it : Config.OPTIONS) {
-                items.rows.add(toggle(shortName(it), it, () -> Config.wants(it), () -> caption(it), () -> Config.toggle(it)));
-            }
-            Panel ctl = new Panel("Control", Items.COMPASS, 150);
-            ctl.rows.add(new Row(Kind.BUTTON, () -> bot.isEnabled() ? "STOP" : "START TRADING", null,
-                    bot::isEnabled, null, this::onStart, BTN_H));
-            ctl.rows.add(info("State", () -> cap(bot.stateName())));
-            ctl.rows.add(info("Trades", () -> String.valueOf(bot.totalTrades())));
-            ctl.rows.add(info("Emeralds", () -> String.valueOf(count(Items.EMERALD))));
-            ctl.rows.add(toggle("Auto /" + Config.sellCommand(), Items.HOPPER, Config::autoSell, () -> "when full", Config::toggleAutoSell));
-            panels.add(items);
+            P ctl = new P("control", "Control", Items.COMPASS, 150);
+            ctl.rows.add(R.big(() -> bot.isEnabled() ? "STOP" : "START TRADING", bot::isEnabled, this::onStart));
+            ctl.rows.add(R.info("State", () -> cap(bot.stateName())));
+            ctl.rows.add(R.info("Trades", () -> String.valueOf(bot.totalTrades())));
+            ctl.rows.add(R.info("Emeralds", () -> String.valueOf(count(Items.EMERALD))));
             panels.add(ctl);
+
+            P set = new P("settings", "Settings", Items.REPEATER, 150);
+            set.rows.add(R.action("Auto /" + Config.sellCommand(), Items.HOPPER, Config::autoSell, () -> "when full", Config::toggleAutoSell));
+            set.rows.add(R.action("Stock limit", Items.CHEST, null,
+                    () -> Config.limit() == 0 ? "Any" : String.valueOf(Config.limit()), Config::cycleLimit));
+            set.rows.add(R.info("Sells only", () -> "apple, g.carrot"));
+            panels.add(set);
+
+            for (String prof : Catalog.PROFESSIONS) {
+                P p = new P(prof, Catalog.title(prof), Catalog.icon(prof), 190);
+                for (Catalog.Entry e : Catalog.of(prof)) p.rows.add(R.entry(e));
+                panels.add(p);
+            }
         } else if (tab == 1) {
-            Panel stock = new Panel("Stock Limit", Items.CHEST, 120);
-            for (int lim : Config.LIMITS) {
-                stock.rows.add(toggle(lim == 0 ? "Unlimited" : String.valueOf(lim), null,
-                        () -> Config.limit() == lim, () -> "", () -> Config.setLimit(lim)));
-            }
-            Panel rules = new Panel("Rules", Items.GOLD_INGOT, 200);
-            rules.rows.add(info("Apples", () -> "1 emerald : 4"));
-            rules.rows.add(info("Golden carrots", () -> "3 emeralds : 3"));
-            rules.rows.add(info("Cheaper deals", () -> "accepted"));
-            rules.rows.add(info("Other items", () -> "any price"));
-            rules.rows.add(toggle("Auto /" + Config.sellCommand(), Items.HOPPER, Config::autoSell, () -> "when full", Config::toggleAutoSell));
-            rules.rows.add(info("Sells only", () -> "apples + g.carrots"));
-            panels.add(stock);
-            panels.add(rules);
-        } else {
-            Panel session = new Panel("Session", Items.CLOCK, 150);
-            session.rows.add(info("Status", () -> bot.isEnabled() ? "Running" : "Stopped"));
-            session.rows.add(info("State", () -> cap(bot.stateName())));
-            session.rows.add(info("Trades", () -> String.valueOf(bot.totalTrades())));
-            Panel inv = new Panel("Inventory", Items.CHEST, 150);
-            inv.rows.add(info("Emeralds", () -> String.valueOf(count(Items.EMERALD))));
-            inv.rows.add(info("Apples", () -> String.valueOf(count(Items.APPLE))));
-            inv.rows.add(info("Golden carrots", () -> String.valueOf(count(Items.GOLDEN_CARROT))));
-            inv.rows.add(info("Free slots", () -> String.valueOf(freeSlots())));
+            P session = new P("session", "Session", Items.CLOCK, 150);
+            session.rows.add(R.info("Status", () -> bot.isEnabled() ? "Running" : "Stopped"));
+            session.rows.add(R.info("State", () -> cap(bot.stateName())));
+            session.rows.add(R.info("Trades", () -> String.valueOf(bot.totalTrades())));
             panels.add(session);
+
+            P inv = new P("inventory", "Inventory", Items.CHEST, 150);
+            inv.rows.add(R.info("Emeralds", () -> String.valueOf(count(Items.EMERALD))));
+            inv.rows.add(R.info("Apples", () -> String.valueOf(count(Items.APPLE))));
+            inv.rows.add(R.info("Golden carrots", () -> String.valueOf(count(Items.GOLDEN_CARROT))));
+            inv.rows.add(R.info("Free slots", () -> String.valueOf(freeSlots())));
             panels.add(inv);
+        } else {
+            P layout = new P("cfg_layout", "Layout", Items.PAINTING, 150);
+            layout.rows.add(R.action("Reset layout", Items.BARRIER, null, () -> "", () -> { Config.resetLayout(); build(); }));
+            layout.rows.add(R.action("Expand all", Items.LIME_DYE, null, () -> "", () -> setAllCollapsed(false)));
+            layout.rows.add(R.action("Collapse all", Items.GRAY_DYE, null, () -> "", () -> setAllCollapsed(true)));
+            panels.add(layout);
+
+            P items = new P("cfg_items", "Items", Items.EMERALD, 150);
+            items.rows.add(R.action("Enable all", Items.LIME_DYE, null, () -> Config.enabledCount() + " on", () -> Config.setAll(true)));
+            items.rows.add(R.action("Disable all", Items.GRAY_DYE, null, () -> "", () -> Config.setAll(false)));
+            items.rows.add(R.action("Reset prices", Items.GOLD_INGOT, null, () -> "", Config::resetPrices));
+            panels.add(items);
         }
+        place();
     }
 
-    private void layout() {
-        int total = -PANEL_GAP, maxH = 0;
-        for (Panel p : panels) {
-            int h = HEADER + 4;
-            for (Row r : p.rows) h += r.h + ROW_GAP;
-            p.h = h + 3;
-            total += p.w + PANEL_GAP;
-            maxH = Math.max(maxH, p.h);
-        }
-        int x = (width - total) / 2;
-        int top = TOP_MARGIN + Math.max(0, (height - TOP_MARGIN - BOTTOM_MARGIN - maxH) / 2);
-        for (Panel p : panels) {
-            p.x = x;
-            p.y = top;
-            int ry = p.y + HEADER + 4;
-            for (Row r : p.rows) {
-                r.x = p.x + 5; r.w = p.w - 10; r.y = ry;
-                ry += r.h + ROW_GAP;
-            }
-            x += p.w + PANEL_GAP;
-        }
+    private void setAllCollapsed(boolean c) {
+        Config.setCollapsed("control", c);
+        Config.setCollapsed("settings", c);
+        for (String prof : Catalog.PROFESSIONS) Config.setCollapsed(prof, c);
     }
 
-    // ---------------------------------------------------------------- init
-
-    private int pillX() { return (width - (TABS.length * TAB_W + 8)) / 2; }
-    private int pillY() { return height - 34; }
-
-    @Override
-    protected void init() {
-        build();
-        layout();
-        for (Panel p : panels) {
-            for (Row r : p.rows) {
-                if (r.on != null) r.onAnim = r.on.getAsBoolean() ? 1f : 0f;
-                if (r.click != null) hit(r.x, r.y, r.w, r.h, r.click);
-            }
-        }
-        for (int i = 0; i < TABS.length; i++) {
-            int idx = i;
-            hit(pillX() + 4 + i * TAB_W, pillY() + 4, TAB_W, TAB_H, () -> pendingTab = idx);
-        }
-        tabAnimX = pillX() + 4 + tab * TAB_W;
+    private boolean defaultCollapsed(String id) {
+        if (tab != 0) return false;
+        return !(id.equals("control") || id.equals("settings") || id.equals("farmer"));
     }
 
-    /** An invisible click area (selectable but never drawn). */
-    private void hit(int x, int y, int w, int h, Runnable action) {
-        addSelectableChild(ButtonWidget.builder(Text.empty(), b -> action.run())
-                .dimensions(x, y, w, h).build());
+    /** Restore saved positions / collapse state, and flow the rest into columns. */
+    private void place() {
+        List<P> unplaced = new ArrayList<>();
+        for (P p : panels) {
+            Boolean col = Config.collapsed(p.id);
+            p.collapsed = col != null ? col : defaultCollapsed(p.id);
+            p.open = p.collapsed ? 0f : 1f;
+            float[] pos = Config.pos(p.id);
+            if (pos != null) { p.x = pos[0]; p.y = pos[1]; } else unplaced.add(p);
+        }
+        float x = 14, y = 34, colW = 0;
+        for (P p : unplaced) {
+            int h = ph(p);
+            if (y + h > height - 56 && y > 34) { x += colW + 12; y = 34; colW = 0; }
+            p.x = x; p.y = y;
+            y += h + 8;
+            colW = Math.max(colW, pw(p));
+        }
     }
 
     private void onStart() {
@@ -187,35 +184,192 @@ public class AutoTraderScreen extends Screen {
         }
     }
 
-    // -------------------------------------------------------------- render
+    // ------------------------------------------------------------- geometry
+
+    private int pillX() { return (width - (TABS.length * TAB_W + 8)) / 2; }
+    private int pillY() { return height - 34; }
+
+    private int pw(P p) { return (p.collapsed && p.open < 0.5f) ? Math.min(p.w, COLLAPSED_W) : p.w; }
+    private int contentH(P p) { int h = 0; for (R r : p.rows) h += r.h + ROW_GAP; return h; }
+    private int maxBody() { return Math.max(60, Math.min(250, height - 110)); }
+    private int bodyFull(P p) { return Math.min(contentH(p), maxBody()); }
+    private int bodyShown(P p) { return Math.round(bodyFull(p) * p.open); }
+    private int ph(P p) { int b = bodyShown(p); return HEADER + (b > 0 ? 3 + b + 3 : 0); }
+    private int maxScroll(P p) { return Math.max(0, contentH(p) - bodyFull(p)); }
+
+    private static int plusX(R r) { return r.x + r.w - 14; }
+    private static int minusX(R r) { return plusX(r) - 36; }
+
+    // ----------------------------------------------------------------- init
+
+    @Override
+    protected void init() {
+        build();
+        prevL = leftDown();
+        prevR = rightDown();
+        tabAnimX = pillX() + 4 + tab * TAB_W;
+    }
+
+    private static boolean leftDown() {
+        long win = GLFW.glfwGetCurrentContext();
+        return win != 0L && GLFW.glfwGetMouseButton(win, GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS;
+    }
+
+    private static boolean rightDown() {
+        long win = GLFW.glfwGetCurrentContext();
+        return win != 0L && GLFW.glfwGetMouseButton(win, GLFW.GLFW_MOUSE_BUTTON_RIGHT) == GLFW.GLFW_PRESS;
+    }
+
+    // ---------------------------------------------------------------- input
+
+    private void handleMouse(int mx, int my) {
+        boolean l = leftDown(), r = rightDown();
+
+        if (l && !prevL) onLeftPress(mx, my);
+        if (l && dragP != null) {
+            if (!dragMoved && (Math.abs(mx - pressX) > 2 || Math.abs(my - pressY) > 2)) dragMoved = true;
+            if (dragMoved) { dragP.x = mx - dragDX; dragP.y = my - dragDY; }
+        }
+        if (l && scrollP != null) setScrollFromMouse(scrollP, my);
+        if (!l && prevL) onLeftRelease();
+        if (r && !prevR) onRightPress(mx, my);
+
+        prevL = l;
+        prevR = r;
+    }
+
+    private void onLeftPress(int mx, int my) {
+        for (int i = 0; i < TABS.length; i++) {
+            if (inside(mx, my, pillX() + 4 + i * TAB_W, pillY() + 4, TAB_W, TAB_H)) { pendingTab = i; return; }
+        }
+        for (int i = panels.size() - 1; i >= 0; i--) {
+            P p = panels.get(i);
+            int x = (int) p.x, y = (int) p.y, w = pw(p), h = ph(p);
+            if (!inside(mx, my, x, y, w, h)) continue;
+
+            panels.remove(i);          // bring to front
+            panels.add(p);
+
+            if (my < y + HEADER) {
+                if (mx >= x + w - 22) toggleCollapse(p);
+                else { dragP = p; dragDX = mx - p.x; dragDY = my - p.y; dragMoved = false; pressX = mx; pressY = my; }
+            } else {
+                bodyClick(p, mx, my);
+            }
+            return;
+        }
+    }
+
+    private void onLeftRelease() {
+        if (dragP != null) {
+            if (!dragMoved) toggleCollapse(dragP);
+            else Config.setPos(dragP.id, dragP.x, dragP.y);
+            dragP = null;
+        }
+        scrollP = null;
+    }
+
+    private void onRightPress(int mx, int my) {
+        for (int i = panels.size() - 1; i >= 0; i--) {
+            P p = panels.get(i);
+            if (inside(mx, my, (int) p.x, (int) p.y, pw(p), HEADER)) { toggleCollapse(p); return; }
+            if (inside(mx, my, (int) p.x, (int) p.y, pw(p), ph(p))) return;
+        }
+    }
+
+    private void toggleCollapse(P p) {
+        p.collapsed = !p.collapsed;
+        Config.setCollapsed(p.id, p.collapsed);
+        Config.setPos(p.id, p.x, p.y);
+    }
+
+    private void bodyClick(P p, int mx, int my) {
+        if (p.collapsed || p.open < 0.6f) return;
+        int bodyTop = (int) p.y + HEADER + 3, shown = bodyShown(p);
+        if (my < bodyTop || my >= bodyTop + shown) return;
+
+        if (maxScroll(p) > 0 && mx >= p.x + pw(p) - 9) { scrollP = p; setScrollFromMouse(p, my); return; }
+
+        for (R r : p.rows) {
+            if (!inside(mx, my, r.x, r.y, r.w, r.h)) continue;
+            if (r.entry != null) {
+                if (inside(mx, my, plusX(r), r.y + 3, 12, 12)) Config.stepPrice(r.entry, +1);
+                else if (inside(mx, my, minusX(r), r.y + 3, 12, 12)) Config.stepPrice(r.entry, -1);
+                else Config.toggle(r.entry);
+            } else if (r.click != null) {
+                r.click.run();
+            }
+            return;
+        }
+    }
+
+    private void setScrollFromMouse(P p, int my) {
+        int bodyTop = (int) p.y + HEADER + 3, shown = Math.max(1, bodyShown(p));
+        int thumb = Math.max(12, shown * shown / Math.max(1, contentH(p)));
+        float ratio = (my - bodyTop - thumb / 2f) / Math.max(1f, shown - thumb);
+        p.scroll = Math.max(0f, Math.min(1f, ratio)) * maxScroll(p);
+    }
+
+    /** Mouse wheel scrolls the panel under the cursor (no @Override: signature differs between versions). */
+    public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
+        for (int i = panels.size() - 1; i >= 0; i--) {
+            P p = panels.get(i);
+            if (inside((int) mouseX, (int) mouseY, (int) p.x, (int) p.y, pw(p), ph(p))) {
+                p.scroll = Math.max(0f, Math.min(maxScroll(p), p.scroll - (float) verticalAmount * 24f));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // --------------------------------------------------------------- render
 
     @Override
     public void render(DrawContext c, int mx, int my, float delta) {
         if (pendingTab >= 0) {
             tab = pendingTab;
             pendingTab = -1;
-            clearAndInit();
+            dragP = null; scrollP = null;
+            build();
         }
         super.render(c, mx, my, delta);
+        try {
+            renderInner(c, mx, my);
+        } catch (Throwable t) {
+            if (!errored) { errored = true; t.printStackTrace(); }
+            try { c.disableScissor(); } catch (Throwable ignored) {}
+            text(c, "UI error: " + t.getClass().getSimpleName(), 10, 10, 0xFFFF6666);
+        }
+    }
+
+    private void renderInner(DrawContext c, int mx, int my) {
+        handleMouse(mx, my);
+        hint = "";
 
         long now = System.currentTimeMillis();
         double pulse = 0.5 + 0.5 * Math.sin(now / 400.0);
 
-        // backdrop tint + drifting sparkles
         c.fillGradient(0, 0, width, height, 0x55140028, 0x99000010);
         sparkles(c, now);
 
-        // animated title
         String brand = "AUTO TRADER";
         int bw = 0;
         for (int i = 0; i < brand.length(); i++) bw += textRenderer.getWidth(Text.literal(brand.substring(i, i + 1)).formatted(Formatting.BOLD));
         gradientText(c, brand, (width - bw) / 2, 9, now);
 
-        for (Panel p : panels) drawPanel(c, p, mx, my, now, pulse);
+        for (P p : new ArrayList<>(panels)) {
+            p.open += ((p.collapsed ? 0f : 1f) - p.open) * 0.3f;
+            if (Math.abs(p.open - (p.collapsed ? 0f : 1f)) < 0.01f) p.open = p.collapsed ? 0f : 1f;
+            p.scroll = Math.max(0f, Math.min(maxScroll(p), p.scroll));
+            p.x = Math.max(-pw(p) + 40, Math.min(width - 40, p.x));
+            p.y = Math.max(2, Math.min(height - 30, p.y));
+            drawPanel(c, p, mx, my, now, pulse);
+        }
 
         drawTabs(c, mx, my);
 
-        String esc = "ESC  close";
+        if (!hint.isEmpty()) centered(c, textRenderer.trimToWidth(hint, width - 20), width / 2, height - 48, 0xFFC4B5FD);
+        String esc = "ESC  close   |   drag headers to move, click to collapse";
         text(c, esc, width - 10 - textRenderer.getWidth(esc), 9, MUTED);
     }
 
@@ -243,54 +397,83 @@ public class AutoTraderScreen extends Screen {
         }
     }
 
-    private void drawPanel(DrawContext c, Panel p, int mx, int my, long now, double pulse) {
-        int x = p.x, y = p.y, w = p.w, h = p.h;
+    private void drawPanel(DrawContext c, P p, int mx, int my, long now, double pulse) {
+        int x = (int) p.x, y = (int) p.y, w = pw(p), h = ph(p);
+        boolean top = dragP == p;
 
         rrect(c, x - 3, y - 3, w + 6, h + 6, 0x33000000);
-        rrect(c, x - 1, y - 1, w + 2, h + 2, ((int) (0x30 + 0x30 * pulse) << 24) | 0xA78BFA);
+        rrect(c, x - 1, y - 1, w + 2, h + 2, ((int) ((top ? 0x60 : 0x30) + 0x30 * pulse) << 24) | 0xA78BFA);
         vgradRound(c, x, y, w, h, 0xF02A0F52, 0xF0170733);
 
-        // faint animated waves (like the texture on the panels)
-        for (int k = 0; k < 3; k++) {
+        for (int k = 0; k < 3 && h > 40; k++) {                         // faint animated waves
             double base = y + h * (0.30 + 0.25 * k);
             for (int xx = x + 4; xx < x + w - 4; xx += 2) {
                 int yy = (int) (base + Math.sin(xx * 0.07 + now * 0.0015 + k * 2.0) * 3);
-                c.fill(xx, yy, xx + 2, yy + 1, 0x12FFFFFF);
+                if (yy > y + HEADER && yy < y + h - 2) c.fill(xx, yy, xx + 2, yy + 1, 0x12FFFFFF);
             }
         }
 
-        // header
-        c.fill(x + 2, y + 1, x + w - 2, y + HEADER, 0x1CFFFFFF);
-        c.fill(x + 6, y + HEADER, x + w - 6, y + HEADER + 1, 0x33FFFFFF);
-        c.drawItem(new ItemStack(p.icon), x + 7, y + 4);
-        c.drawText(textRenderer, Text.literal(p.title).formatted(Formatting.BOLD), x + 28, y + 8, 0xFFFFFFFF, true);
-        chevron(c, x + w - 14, y + 10, VIOLET_LIGHT);
+        boolean hovHeader = inside(mx, my, x, y, w, HEADER);
+        c.fill(x + 2, y + 1, x + w - 2, y + HEADER, hovHeader ? 0x30FFFFFF : 0x1CFFFFFF);
+        c.drawItem(new ItemStack(p.icon), x + 4, y + 3);
+        String title = textRenderer.trimToWidth(p.title, w - 50);
+        c.drawText(textRenderer, Text.literal(title).formatted(Formatting.BOLD), x + 24, y + 7, 0xFFFFFFFF, true);
+        if (p.collapsed && p.open < 0.5f) chevronRight(c, x + w - 12, y + 7, VIOLET_LIGHT);
+        else chevronDown(c, x + w - 14, y + 9, VIOLET_LIGHT);
+        if (hovHeader) hint = "Drag to move  |  click or right-click to collapse";
 
-        for (Row r : p.rows) drawRow(c, r, mx, my, now);
+        int shown = bodyShown(p);
+        if (shown <= 1) return;
+
+        c.fill(x + 6, y + HEADER, x + w - 6, y + HEADER + 1, 0x33FFFFFF);
+        int bodyTop = y + HEADER + 3;
+        boolean scrollable = maxScroll(p) > 0;
+        boolean live = !p.collapsed && p.open > 0.6f;
+
+        c.enableScissor(x + 1, bodyTop, x + w - 1, bodyTop + shown);
+        int ry = bodyTop - Math.round(p.scroll);
+        for (R r : p.rows) {
+            r.x = x + PAD;
+            r.w = w - 2 * PAD - (scrollable ? 5 : 0);
+            r.y = ry;
+            if (ry + r.h > bodyTop - 2 && ry < bodyTop + shown + 2) {
+                boolean inBody = live && my >= bodyTop && my < bodyTop + shown && !(dragP != null && dragMoved);
+                drawRow(c, r, mx, my, inBody, now);
+            }
+            ry += r.h + ROW_GAP;
+        }
+        c.disableScissor();
+
+        if (scrollable) {                                                // scrollbar
+            int thumb = Math.max(12, shown * shown / Math.max(1, contentH(p)));
+            int ty = bodyTop + Math.round((shown - thumb) * (p.scroll / Math.max(1f, maxScroll(p))));
+            rrect(c, x + w - 7, bodyTop, 3, shown, 0x22FFFFFF);
+            rrect(c, x + w - 7, ty, 3, thumb, VIOLET_LIGHT);
+        }
     }
 
-    private void drawRow(DrawContext c, Row r, int mx, int my, long now) {
-        boolean clickable = r.click != null;
-        boolean hov = clickable && inside(mx, my, r.x, r.y, r.w, r.h);
-        boolean on = r.on != null && r.on.getAsBoolean();
+    private void drawRow(DrawContext c, R r, int mx, int my, boolean inBody, long now) {
+        boolean clickable = r.entry != null || r.click != null;
+        boolean hov = inBody && clickable && inside(mx, my, r.x, r.y, r.w, r.h);
+        boolean on = r.entry != null ? Config.isEnabled(r.entry) : (r.on != null && r.on.getAsBoolean());
         r.hover += ((hov ? 1f : 0f) - r.hover) * 0.25f;
         r.onAnim += ((on ? 1f : 0f) - r.onAnim) * 0.25f;
 
-        if (r.kind == Kind.BUTTON) {
+        if (r.big) {
             int base = on ? 0xFFDC2626 : 0xFF10B981;
             rrect(c, r.x - 1, r.y - 1, r.w + 2, r.h + 2, (base & 0x00FFFFFF) | 0x55000000);
             rrect(c, r.x, r.y, r.w, r.h, mix(base, 0xFFFFFFFF, 0.18f * r.hover));
             c.fill(r.x + 2, r.y + 1, r.x + r.w - 2, r.y + 2, 0x44FFFFFF);
-            // moving shine
-            int sx = r.x + (int) ((now / 12) % (r.w + 30)) - 14;
+            int sx = r.x + (int) ((now / 12) % (r.w + 30)) - 14;           // moving shine
             int x1 = Math.max(sx, r.x + 2), x2 = Math.min(sx + 8, r.x + r.w - 2);
             if (x2 > x1) c.fill(x1, r.y + 2, x2, r.y + r.h - 2, 0x22FFFFFF);
             Text t = Text.literal(r.label.get()).formatted(Formatting.BOLD);
             c.drawText(textRenderer, t, r.x + (r.w - textRenderer.getWidth(t)) / 2, r.y + (r.h - 9) / 2 + 1, 0xFFFFFFFF, true);
+            if (hov) hint = on ? "Stops the bot" : "Walks to villagers and trades by itself";
             return;
         }
 
-        if (r.kind == Kind.INFO) {
+        if (!clickable) {
             rrect(c, r.x, r.y, r.w, r.h, 0x14FFFFFF);
         } else {
             if (r.onAnim > 0.03f) {
@@ -298,22 +481,40 @@ public class AutoTraderScreen extends Screen {
                 rrect(c, r.x, r.y, r.w, r.h, mix(0x008B5CF6, VIOLET, r.onAnim));
                 c.fill(r.x + 2, r.y + 1, r.x + r.w - 2, r.y + 2, (int) (0x38 * r.onAnim) << 24 | 0xFFFFFF);
             }
-            if (r.hover > 0.03f) {
-                rrect(c, r.x, r.y, r.w, r.h, (int) (0x26 * r.hover) << 24 | 0xFFFFFF);
-            }
+            if (r.hover > 0.03f) rrect(c, r.x, r.y, r.w, r.h, (int) (0x26 * r.hover) << 24 | 0xFFFFFF);
         }
 
         int tx = r.x + 7 + Math.round(2 * r.hover);
         if (r.icon != null) {
-            c.drawItem(new ItemStack(r.icon), r.x + 3, r.y + (r.h - 16) / 2);
-            tx = r.x + 23 + Math.round(2 * r.hover);
+            c.drawItem(new ItemStack(r.icon), r.x + 1, r.y + (r.h - 16) / 2);
+            tx = r.x + 19 + Math.round(2 * r.hover);
         }
+        int ty = r.y + (r.h - 9) / 2 + 1;
+        int labelColor = r.onAnim > 0.5f ? 0xFFFFFFFF : TEXT;
+
+        if (r.entry != null) {
+            int cur = Config.maxPrice(r.entry);
+            int mX = minusX(r), pX = plusX(r), by = r.y + 3;
+            boolean hm = inBody && inside(mx, my, mX, by, 12, 12), hp = inBody && inside(mx, my, pX, by, 12, 12);
+            rrect(c, mX, by, 12, 12, hm ? 0x66000000 : 0x33000000);
+            rrect(c, pX, by, 12, 12, hp ? 0x66000000 : 0x33000000);
+            c.fill(mX + 3, by + 5, mX + 9, by + 6, 0xFFFFFFFF);
+            c.fill(pX + 3, by + 5, pX + 9, by + 6, 0xFFFFFFFF);
+            c.fill(pX + 5, by + 3, pX + 6, by + 9, 0xFFFFFFFF);
+            String val = cur >= 64 ? "any" : String.valueOf(cur);
+            centered(c, val, (mX + 12 + pX) / 2, ty, on ? 0xFFFFFFFF : 0xFFB9A8E8);
+            text(c, textRenderer.trimToWidth(r.label.get(), Math.max(10, mX - tx - 3)), tx, ty, labelColor);
+            if (hm || hp) hint = "Max emeralds you pay per trade for " + r.entry.name + " (any = no limit)";
+            else if (hov) hint = r.entry.name + ": click to " + (on ? "stop" : "start") + " buying  |  max "
+                    + (cur >= 64 ? "any" : cur) + " emeralds per trade"
+                    + (r.entry.extra != null ? "  |  needs " + r.entry.extra.getName().getString() + " in inventory" : "");
+            return;
+        }
+
         String val = r.value == null ? "" : r.value.get();
         int vw = textRenderer.getWidth(val);
-        int ty = r.y + (r.h - 9) / 2 + 1;
-        String label = textRenderer.trimToWidth(r.label.get(), Math.max(10, r.x + r.w - 6 - vw - 6 - tx));
-        text(c, label, tx, ty, r.onAnim > 0.5f ? 0xFFFFFFFF : TEXT);
-        if (!val.isEmpty()) text(c, val, r.x + r.w - 6 - vw, ty, r.kind == Kind.INFO ? 0xFFC4B5FD : (on ? 0xFFEDE9FE : 0xFF8B7AB8));
+        text(c, textRenderer.trimToWidth(r.label.get(), Math.max(10, r.x + r.w - 6 - vw - 6 - tx)), tx, ty, labelColor);
+        if (!val.isEmpty()) text(c, val, r.x + r.w - 6 - vw, ty, clickable ? (on ? 0xFFEDE9FE : 0xFF8B7AB8) : 0xFFC4B5FD);
     }
 
     private void drawTabs(DrawContext c, int mx, int my) {
@@ -333,7 +534,7 @@ public class AutoTraderScreen extends Screen {
         }
     }
 
-    // ------------------------------------------------------------- helpers
+    // -------------------------------------------------------------- helpers
 
     private int count(Item item) {
         if (client == null || client.player == null) return 0;
@@ -356,18 +557,6 @@ public class AutoTraderScreen extends Screen {
         return s.isEmpty() ? s : Character.toUpperCase(s.charAt(0)) + s.substring(1);
     }
 
-    private static String caption(Item i) {
-        if (i == Items.APPLE) return "1 for 4";
-        if (i == Items.GOLDEN_CARROT) return "3 for 3";
-        return "any";
-    }
-
-    private static String shortName(Item i) {
-        if (i == Items.GLISTERING_MELON_SLICE) return "Melon Slice";
-        if (i == Items.SUSPICIOUS_STEW) return "Sus. Stew";
-        return i.getName().getString();
-    }
-
     private static boolean inside(int mx, int my, int x, int y, int w, int h) {
         return mx >= x && mx < x + w && my >= y && my < y + h;
     }
@@ -380,12 +569,17 @@ public class AutoTraderScreen extends Screen {
         text(c, s, cx - textRenderer.getWidth(s) / 2, y, color);
     }
 
-    private static void chevron(DrawContext c, int cx, int y, int col) {
+    private static void chevronDown(DrawContext c, int cx, int y, int col) {
         for (int i = 0; i < 4; i++) c.fill(cx - 4 + i, y + i, cx + 5 - i, y + i + 1, col);
+    }
+
+    private static void chevronRight(DrawContext c, int x, int cy, int col) {
+        for (int i = 0; i < 4; i++) c.fill(x + i, cy + i, x + i + 1, cy + 9 - i, col);
     }
 
     /** Rounded rectangle (radius 2), non-overlapping fills so translucent colours stay even. */
     private static void rrect(DrawContext c, int x, int y, int w, int h, int col) {
+        if (w < 4 || h < 4) { c.fill(x, y, x + w, y + h, col); return; }
         c.fill(x + 2, y, x + w - 2, y + 1, col);
         c.fill(x + 1, y + 1, x + w - 1, y + 2, col);
         c.fill(x, y + 2, x + w, y + h - 2, col);
@@ -393,7 +587,6 @@ public class AutoTraderScreen extends Screen {
         c.fill(x + 2, y + h - 1, x + w - 2, y + h, col);
     }
 
-    /** Rounded rectangle with a top-to-bottom colour gradient. */
     private static void vgradRound(DrawContext c, int x, int y, int w, int h, int top, int bottom) {
         for (int i = 0; i < h; i++) {
             int inset = (i == 0 || i == h - 1) ? 2 : (i == 1 || i == h - 2) ? 1 : 0;

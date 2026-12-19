@@ -22,11 +22,15 @@ public class AutoTraderMod implements ClientModInitializer {
                 "key.autotrader.menu", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_K, category));
 
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
-            while (toggle.wasPressed()) BOT.toggle(mc);
-            while (menu.wasPressed()) {
-                if (mc.currentScreen == null) mc.setScreen(new AutoTraderScreen(null));
+            try {
+                while (toggle.wasPressed()) BOT.toggle(mc);
+                while (menu.wasPressed()) {
+                    if (mc.currentScreen == null) mc.setScreen(new AutoTraderScreen(null));
+                }
+            } catch (Throwable t) {
+                t.printStackTrace();
             }
-            BOT.onTick(mc);
+            BOT.onTick(mc);   // has its own error guard
         });
     }
 }

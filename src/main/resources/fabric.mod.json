@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "autotrader",
+  "version": "${version}",
+  "name": "Auto Farmer Trader",
+  "description": "Automatically walks to farmer villagers and trades emeralds for the items you pick.",
+  "authors": ["you"],
+  "environment": "client",
+  "entrypoints": { "client": ["com.example.autotrader.AutoTraderMod"] },
+  "depends": {
+    "fabricloader": ">=0.18.0",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}

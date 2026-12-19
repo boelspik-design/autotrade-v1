@@ -11,6 +11,7 @@ import net.minecraft.registry.Registries;
 import net.minecraft.world.World;
 
 import java.util.*;
+import java.util.function.Predicate;
 
 /**
  * A* over the blocks the client has loaded. Every node is a "feet" block position.
@@ -43,6 +44,13 @@ public final class PathFinder {
         return shape.getMax(Direction.Axis.Y) <= 0.6;
     }
 
+    /** Approximate eye height above a feet block: standing, crouching or crawling. */
+    public static double eyeHeight(World w, BlockPos n) {
+        if (passable(w, n.up()) && passable(w, n.up(2))) return 1.62;
+        if (passable(w, n.up())) return 1.27;
+        return 0.4;
+    }
+
     /** For debugging: what the bot thinks it is standing in / on. */
     public static String describe(World w, BlockPos feet) {
         return "feet=" + name(w, feet) + ", floor=" + name(w, feet.down()) + ", head=" + name(w, feet.up());
@@ -69,7 +77,8 @@ public final class PathFinder {
      * @return list of feet positions to walk through (start excluded), an empty list if
      *         already within reach, or null if no path exists.
      */
-    public static List<BlockPos> find(World w, BlockPos start, Vec3d goalPoint, double reach) {
+    public static List<BlockPos> find(World w, BlockPos start, Vec3d goalPoint, double reach,
+                                      Predicate<BlockPos> extraGoal) {
         PriorityQueue<Node> open = new PriorityQueue<>(Comparator.comparingDouble(Node::f));
         Map<BlockPos, Double> best = new HashMap<>();
         Set<BlockPos> closed = new HashSet<>();
@@ -83,7 +92,7 @@ public final class PathFinder {
             if (!closed.add(n.pos)) continue;
             expanded++;
 
-            if (isGoal(n.pos, goalPoint, reach)) return rebuild(n);
+            if (isGoal(n.pos, goalPoint, reach) && extraGoal.test(n.pos)) return rebuild(n);
 
             for (Move m : neighbours(w, n.pos)) {
                 if (closed.contains(m.to)) continue;

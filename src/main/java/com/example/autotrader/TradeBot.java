@@ -19,6 +19,10 @@ import net.minecraft.text.Text;
 import net.minecraft.util.ActionResult;
 import net.minecraft.util.Hand;
 import net.minecraft.util.hit.EntityHitResult;
+import net.minecraft.util.hit.HitResult;
+import net.minecraft.util.math.Box;
+import net.minecraft.world.RaycastContext;
+import net.minecraft.world.World;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
@@ -145,12 +149,12 @@ public final class TradeBot {
         for (VillagerEntity v : farmers) {
             if (tried++ >= 5) break;
             Vec3d goal = goalPoint(v);
-            List<BlockPos> found = PathFinder.find(w, p.getBlockPos(), goal, REACH);
+            List<BlockPos> found = PathFinder.find(w, p.getBlockPos(), goal, REACH, pos -> hasLos(w, pos, v));
             if (found == null) {
                 cooldown.put(v.getUuid(), tick + FAIL_COOLDOWN);
                 if (tick - lastDiag > 200) {
                     lastDiag = tick;
-                    chat(mc, "Auto Trader: no walkable path to a farmer. " + PathFinder.describe(w, p.getBlockPos()));
+                    chat(mc, "Auto Trader: no farmer reachable with a clear view (walls/other villagers in the way). " + PathFinder.describe(w, p.getBlockPos()));
                 }
                 continue;
             }
@@ -179,7 +183,7 @@ public final class TradeBot {
     private void tickWalk(MinecraftClient mc, ClientPlayerEntity p, ClientWorld w) {
         if (target == null || !target.isAlive() || target.isRemoved()) { resetTarget(); return; }
 
-        if (inReach(p, target)) {
+        if (inReach(p, target) && aimPoint(w, p.getEyePos(), target) != null) {
             releaseKeys(mc);
             state = State.INTERACT; interactTicks = 0;
             return;
@@ -226,7 +230,8 @@ public final class TradeBot {
 
     private boolean repath(MinecraftClient mc, ClientPlayerEntity p, ClientWorld w) {
         if (++repaths > 8) { giveUp(mc, FAIL_COOLDOWN); return false; }
-        List<BlockPos> found = PathFinder.find(w, p.getBlockPos(), goalPoint(target), REACH);
+        List<BlockPos> found = PathFinder.find(w, p.getBlockPos(), goalPoint(target), REACH,
+                pos -> hasLos(w, pos, target));
         if (found == null) { giveUp(mc, FAIL_COOLDOWN); return false; }
         path = found; pathIndex = 0; pathAge = 0; stuckTicks = 0;
         return !found.isEmpty() || inReach(p, target);
@@ -247,9 +252,13 @@ public final class TradeBot {
     private void tickInteract(MinecraftClient mc, ClientPlayerEntity p) {
         releaseKeys(mc);
         if (target == null || !target.isAlive()) { resetTarget(); return; }
-        if (!inReach(p, target)) { state = State.WALK; pathAge = 0; path = List.of(); pathIndex = 0; return; }
+        Vec3d eye = p.getEyePos();
+        Vec3d t = inReach(p, target) ? aimPoint(mc.world, eye, target) : null;
+        if (t == null) {   // too far or something is in the way: keep walking to a spot with a clear view
+            state = State.WALK; pathAge = 0; path = List.of(); pathIndex = 0;
+            return;
+        }
 
-        Vec3d eye = p.getEyePos(), t = goalPoint(target);
         double dx = t.x - eye.x, dy = t.y - eye.y, dz = t.z - eye.z;
         p.setYaw((float) (MathHelper.atan2(dz, dx) * 57.29577951308232) - 90f);
         p.setPitch((float) -(MathHelper.atan2(dy, Math.sqrt(dx * dx + dz * dz)) * 57.29577951308232));
@@ -257,7 +266,42 @@ public final class TradeBot {
         interactTicks++;
         // Aim first, let the server receive the new rotation, then do a real right-click.
         if (interactTicks % 20 == 4) rightClick(mc, p);
-        if (interactTicks > 70) giveUp(mc, FAIL_COOLDOWN);
+        if (interactTicks > 70) {
+            chat(mc, "Auto Trader: villager didn't open - the server may be rejecting the click");
+            giveUp(mc, FAIL_COOLDOWN);
+        }
+    }
+
+    // ---- line of sight (a villager behind a wall can't be clicked, like in the real game) ----
+
+    private static Vec3d aimPoint(World w, Vec3d eye, VillagerEntity v) {
+        Box b = v.getBoundingBox();
+        double cx = (b.minX + b.maxX) / 2, cz = (b.minZ + b.maxZ) / 2, h = b.maxY - b.minY;
+        for (double f : new double[]{0.5, 0.85, 0.2}) {
+            Vec3d pt = new Vec3d(cx, b.minY + h * f, cz);
+            if (clear(w, eye, pt, v)) return pt;
+        }
+        return null;
+    }
+
+    private static boolean hasLos(World w, BlockPos node, VillagerEntity v) {
+        Vec3d eye = new Vec3d(node.getX() + 0.5, node.getY() + PathFinder.eyeHeight(w, node), node.getZ() + 0.5);
+        return aimPoint(w, eye, v) != null;
+    }
+
+    /** True if nothing (no block, no other villager/mob) is between `from` and `to`. */
+    private static boolean clear(World w, Vec3d from, Vec3d to, VillagerEntity target) {
+        if (w.raycast(new RaycastContext(from, to, RaycastContext.ShapeType.OUTLINE,
+                RaycastContext.FluidHandling.NONE, target)).getType() != HitResult.Type.MISS) return false;
+
+        double maxSq = from.squaredDistanceTo(to);
+        for (net.minecraft.entity.Entity e : w.getOtherEntities(target, new Box(from, to).expand(0.5),
+                en -> en instanceof net.minecraft.entity.LivingEntity le && le.isAlive()
+                        && !(en instanceof net.minecraft.entity.player.PlayerEntity))) {
+            Optional<Vec3d> hit = e.getBoundingBox().expand(0.1).raycast(from, to);
+            if (hit.isPresent() && from.squaredDistanceTo(hit.get()) < maxSq - 0.01) return false;   // someone is in front
+        }
+        return true;
     }
 
     /** Same packet sequence as a real right-click on an entity you are looking at. */

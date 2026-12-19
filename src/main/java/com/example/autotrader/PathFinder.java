@@ -6,6 +6,8 @@ import net.minecraft.block.Blocks;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.util.shape.VoxelShape;
+import net.minecraft.registry.Registries;
 import net.minecraft.world.World;
 
 import java.util.*;
@@ -35,7 +37,19 @@ public final class PathFinder {
         BlockState s = w.getBlockState(p);
         if (HAZARDS.contains(s.getBlock())) return false;
         if (!s.getFluidState().isEmpty()) return false;
-        return s.getCollisionShape(w, p).isEmpty();
+        VoxelShape shape = s.getCollisionShape(w, p);
+        if (shape.isEmpty()) return true;
+        // Carpets, moss carpet, snow layers, bottom slabs... are low enough to simply walk over (step height 0.6).
+        return shape.getMax(Direction.Axis.Y) <= 0.6;
+    }
+
+    /** For debugging: what the bot thinks it is standing in / on. */
+    public static String describe(World w, BlockPos feet) {
+        return "feet=" + name(w, feet) + ", floor=" + name(w, feet.down()) + ", head=" + name(w, feet.up());
+    }
+
+    private static String name(World w, BlockPos p) {
+        return Registries.BLOCK.getId(w.getBlockState(p).getBlock()).getPath();
     }
 
     private static boolean solidFloor(World w, BlockPos p) {

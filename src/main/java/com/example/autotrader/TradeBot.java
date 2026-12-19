@@ -16,7 +16,9 @@ import net.minecraft.screen.ScreenHandler;
 import net.minecraft.screen.slot.Slot;
 import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.text.Text;
+import net.minecraft.util.ActionResult;
 import net.minecraft.util.Hand;
+import net.minecraft.util.hit.EntityHitResult;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
@@ -53,6 +55,7 @@ public final class TradeBot {
     private int totalTrades;
     private int sellTicks, sellNoProgress, sellEndWait, lastRemaining = -1, sellCooldown;
     private boolean justSold, abortFull;
+    private long lastDiag = -1000;
 
     public boolean isEnabled() { return enabled; }
 
@@ -143,7 +146,14 @@ public final class TradeBot {
             if (tried++ >= 5) break;
             Vec3d goal = goalPoint(v);
             List<BlockPos> found = PathFinder.find(w, p.getBlockPos(), goal, REACH);
-            if (found == null) { cooldown.put(v.getUuid(), tick + FAIL_COOLDOWN); continue; }
+            if (found == null) {
+                cooldown.put(v.getUuid(), tick + FAIL_COOLDOWN);
+                if (tick - lastDiag > 200) {
+                    lastDiag = tick;
+                    chat(mc, "Auto Trader: no walkable path to a farmer. " + PathFinder.describe(w, p.getBlockPos()));
+                }
+                continue;
+            }
             target = v; path = found; pathIndex = 0; pathAge = 0; stuckTicks = 0; repaths = 0;
             lastPos = new Vec3d(p.getX(), p.getY(), p.getZ());
             state = State.WALK;
@@ -245,8 +255,20 @@ public final class TradeBot {
         p.setPitch((float) -(MathHelper.atan2(dy, Math.sqrt(dx * dx + dz * dz)) * 57.29577951308232));
 
         interactTicks++;
-        if (interactTicks % 20 == 3) mc.interactionManager.interactEntity(p, target, Hand.MAIN_HAND);
+        // Aim first, let the server receive the new rotation, then do a real right-click.
+        if (interactTicks % 20 == 4) rightClick(mc, p);
         if (interactTicks > 70) giveUp(mc, FAIL_COOLDOWN);
+    }
+
+    /** Same packet sequence as a real right-click on an entity you are looking at. */
+    private void rightClick(MinecraftClient mc, ClientPlayerEntity p) {
+        Vec3d eye = p.getEyePos();
+        Vec3d end = eye.add(p.getRotationVec(1.0f).multiply(6.0));
+        Vec3d hit = target.getBoundingBox().raycast(eye, end).orElse(target.getBoundingBox().getCenter());
+        EntityHitResult ehr = new EntityHitResult(target, hit);
+        ActionResult r = mc.interactionManager.interactEntityAtLocation(p, target, ehr, Hand.MAIN_HAND);
+        if (!r.isAccepted()) r = mc.interactionManager.interactEntity(p, target, Hand.MAIN_HAND);
+        if (r.isAccepted()) p.swingHand(Hand.MAIN_HAND);
     }
 
     // ------------------------------------------------------------------ trading
@@ -397,6 +419,10 @@ public final class TradeBot {
         mc.options.jumpKey.setPressed(false);
         mc.options.sprintKey.setPressed(false);
         mc.options.sneakKey.setPressed(false);
+    }
+
+    private static void chat(MinecraftClient mc, String s) {
+        if (mc.player != null) mc.player.sendMessage(Text.literal(s), false);
     }
 
     private static void msg(MinecraftClient mc, String s) {

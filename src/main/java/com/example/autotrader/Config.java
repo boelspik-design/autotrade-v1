@@ -82,6 +82,8 @@ public final class Config {
         return c.isEmpty() ? "sell" : c;
     }
 
+    public static void setLimit(int l) { data.limit = l; save(); }
+
     public static void cycleLimit() {
         int idx = 0;
         for (int i = 0; i < LIMITS.length; i++) if (LIMITS[i] == data.limit) idx = i;

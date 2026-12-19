@@ -58,10 +58,14 @@ public final class TradeBot {
 
     private int totalTrades;
     private int sellTicks, sellNoProgress, sellEndWait, lastRemaining = -1, sellCooldown;
-    private boolean justSold, abortFull;
+    private boolean justSold, abortFull, skippedPrice;
     private long lastDiag = -1000;
 
     public boolean isEnabled() { return enabled; }
+
+    public int totalTrades() { return totalTrades; }
+
+    public String stateName() { return enabled ? state.name().toLowerCase().replace('_', ' ') : "idle"; }
 
     public String status() {
         String s = enabled ? "Running (" + state.name().toLowerCase() + ")" : "Stopped";
@@ -356,6 +360,7 @@ public final class TradeBot {
             if (o.isDisabled()) continue;
             ItemStack a = o.getDisplayedFirstBuyItem(), b = o.getDisplayedSecondBuyItem();
             if (!a.isOf(Items.EMERALD) || !(b.isEmpty() || b.isOf(Items.EMERALD))) continue;   // emerald-only trades
+            if (!priceOk(sell, a, b)) { skippedPrice = true; continue; }                       // too expensive
             if (countItem(p, a.getItem()) < a.getCount()) continue;
             if (!b.isEmpty() && countItem(p, b.getItem()) < b.getCount()) continue;
             return i;
@@ -363,7 +368,24 @@ public final class TradeBot {
         return -1;
     }
 
+    /**
+     * Price limits (never pay more than this, cheaper is fine):
+     *   apples          - 1 emerald for 4 apples
+     *   golden carrots  - 3 emeralds for 3 golden carrots
+     * The offer shown here already includes demand / reputation changes.
+     */
+    private static boolean priceOk(ItemStack sell, ItemStack a, ItemStack b) {
+        int cost = a.getCount() + (b.isEmpty() ? 0 : b.getCount());
+        if (sell.isOf(Items.APPLE)) return sell.getCount() >= 4 && cost <= 1;
+        if (sell.isOf(Items.GOLDEN_CARROT)) return sell.getCount() >= 3 && cost <= 3;
+        return true;
+    }
+
     private void finishTrade(MinecraftClient mc) {
+        if (skippedPrice) {
+            chat(mc, "Auto Trader: price too high on this villager (limit: apples 1 emerald for 4, golden carrots 3 emeralds for 3)");
+            skippedPrice = false;
+        }
         if (target != null) {
             long cd = abortFull ? 0 : (tradesDone > 0 ? TRADED_COOLDOWN : FAIL_COOLDOWN);
             cooldown.put(target.getUuid(), tick + cd);
